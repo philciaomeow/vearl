@@ -320,6 +320,36 @@ pub struct MiningTemplate {
     pub state: Arc<State>,
 }
 
+/// Apply an empty native block reward without cloning unrelated state.
+/// All other blocks keep the existing clone-and-commit path. If root checking
+/// fails (or unwinds), the guard restores both the prior account and minted sum.
+fn apply_empty_native_reward(state: &mut State, height: u64, miner: &PubKey, expected: &Hash) -> Result<(), String> {
+    struct Undo<'a> {
+        state: &'a mut State,
+        miner: PubKey,
+        previous: Option<Account>,
+        minted: u64,
+        committed: bool,
+    }
+    impl Drop for Undo<'_> {
+        fn drop(&mut self) {
+            if self.committed { return; }
+            self.state.minted = self.minted;
+            match self.previous.take() {
+                Some(account) => { self.state.accounts.insert(self.miner, account); }
+                None => { self.state.accounts.remove(&self.miner); }
+            }
+        }
+    }
+    let previous = state.accounts.get(miner).cloned();
+    let minted = state.minted;
+    let mut undo = Undo { state, miner: *miner, previous, minted, committed: false };
+    undo.state.pay_block_reward(height, miner, &WorkClass::Native);
+    if undo.state.accounts_root() != *expected { return Err("bad accounts_root".into()); }
+    undo.committed = true;
+    Ok(())
+}
+
 impl Chain {
     pub fn genesis(params: WorkParams, alloc: &[(PubKey, u64)], genesis_ts: u64, initial_target: u64) -> Self {
         // work parameters: structural constraints + security against structured inputs (docs/03)
@@ -532,17 +562,20 @@ impl Chain {
         if !meets_target(&jp, hd.target) {
             return Err("jackpot above target".into());
         }
-        // Application of the state on a copy (atomic).
-        let mut st = self.state.clone();
-        for t in &block.txs {
-            st.apply_tx(t, hd.height, hd.timestamp, &hd.miner, &p).map_err(|e| format!("tx invalid: {e}"))?;
-        }
-        st.pay_block_reward(hd.height, &hd.miner, &hd.class);
-        if st.accounts_root() != hd.accounts_root {
-            return Err("bad accounts_root".into());
+        // Empty native blocks affect only the miner account and minted sum.
+        // Keep the same root check and atomic rollback without cloning jobs.
+        if block.txs.is_empty() && matches!(&hd.class, WorkClass::Native) {
+            apply_empty_native_reward(&mut self.state, hd.height, &hd.miner, &hd.accounts_root)?;
+        } else {
+            let mut st = self.state.clone();
+            for t in &block.txs {
+                st.apply_tx(t, hd.height, hd.timestamp, &hd.miner, &p).map_err(|e| format!("tx invalid: {e}"))?;
+            }
+            st.pay_block_reward(hd.height, &hd.miner, &hd.class);
+            if st.accounts_root() != hd.accounts_root { return Err("bad accounts_root".into()); }
+            self.state = st;
         }
         let dt = hd.timestamp - self.tip_ts();
-        self.state = st;
         let ema = next_target(self.target, dt);
         self.blocks.push(block);
         self.evict_buried_proof();
@@ -914,4 +947,51 @@ fn search_gpus(
 pub fn make_tx(chain: &Chain, sk: &SigningKey, fee: u64, kind: TxKind) -> SignedTx {
     let from = pubkey(sk);
     SignedTx::new(Tx { from, nonce: chain.state.nonce(&from), fee, kind }, sk)
+}
+
+#[cfg(test)]
+mod empty_native_fastpath_tests {
+    use super::*;
+    #[test]
+    fn matches_original_reward_for_new_and_existing_accounts() {
+        let miner = [7u8; 32];
+        for preexisting in [false, true] {
+            let mut initial = State::default();
+            if preexisting { initial.accounts.insert(miner, Account { balance: 17, nonce: 3 }); }
+            let mut expected = initial.clone();
+            expected.pay_block_reward(123, &miner, &WorkClass::Native);
+            let root = expected.accounts_root();
+            assert!(apply_empty_native_reward(&mut initial, 123, &miner, &root).is_ok());
+            assert_eq!(initial.accounts, expected.accounts);
+            assert_eq!(initial.minted, expected.minted);
+            assert_eq!(initial.accounts_root(), root);
+        }
+    }
+    #[test]
+    fn varied_rewards_match_reference_across_many_blocks() {
+        let mut fast = State::default();
+        let mut reference = State::default();
+        for height in 0..1024u64 {
+            let mut miner = [0u8; 32];
+            miner[..8].copy_from_slice(&(height % 37).to_le_bytes());
+            reference.pay_block_reward(height, &miner, &WorkClass::Native);
+            let expected = reference.accounts_root();
+            apply_empty_native_reward(&mut fast, height, &miner, &expected).unwrap();
+            assert_eq!(fast.accounts, reference.accounts);
+            assert_eq!(fast.minted, reference.minted);
+        }
+    }
+    #[test]
+    fn failed_root_restores_existing_and_new_accounts() {
+        let miner = [9u8; 32];
+        for preexisting in [false, true] {
+            let mut original = State::default();
+            if preexisting { original.accounts.insert(miner, Account { balance: 23, nonce: 4 }); }
+            let before = original.clone();
+            assert!(apply_empty_native_reward(&mut original, 123, &miner, &[0u8; 32]).is_err());
+            assert_eq!(original.accounts, before.accounts);
+            assert_eq!(original.minted, before.minted);
+            assert_eq!(original.accounts_root(), before.accounts_root());
+        }
+    }
 }
